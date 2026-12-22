@@ -159,7 +159,7 @@ async function studentsPage(request, user, url) {
       LEFT JOIN users pu ON pu.id = st.parent_id
       WHERE g.teacher_id = ? AND (? = '' OR u.name LIKE ? OR st.code LIKE ?)
       ORDER BY st.id`, user.id, search, like, like);
-    students = rows.map((r) => ({ ...r, att_pct: r.total ? Math.round((r.present / r.total) * 100) : 0 }));
+    students = rows.map((r) => ({ ...r, att_pct: Number(r.total) ? Math.round((Number(r.present) / Number(r.total)) * 100) : 0 }));
   }
   const added = url.searchParams.get('ok');
   const n = url.searchParams.get('n') || '';
