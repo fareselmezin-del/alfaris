@@ -254,8 +254,24 @@ CREATE TABLE IF NOT EXISTS notifications (
   read_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_students_group ON students(group_id);
+CREATE INDEX IF NOT EXISTS idx_lessons_group ON lessons(group_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_exam ON attempts(exam_id);
 CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, created_at);
+`;
+
+/* ترقيات على قاعدة موجودة — آمنة تتكرر كل مرة */
+const MIGRATIONS = `
+ALTER TABLE exams ADD COLUMN IF NOT EXISTS total_marks INTEGER NOT NULL DEFAULT 20;
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS note TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_exam_student ON attempts(exam_id, student_id);
+CREATE TABLE IF NOT EXISTS outbox (
+  id BIGSERIAL PRIMARY KEY,
+  to_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  to_address TEXT,
+  subject TEXT NOT NULL,
+  body TEXT,
+  created_at TEXT NOT NULL
+);
 `;
 
 let inited = false;
@@ -269,6 +285,9 @@ export async function initSchema() {
   if (inited) return;
   const stmts = pgSchema(SCHEMA).split(';').map((s) => s.trim()).filter(Boolean);
   for (const stmt of stmts) {
+    await conn().query(stmt);
+  }
+  for (const stmt of pgSchema(MIGRATIONS).split(';').map((x) => x.trim()).filter(Boolean)) {
     await conn().query(stmt);
   }
   inited = true;

@@ -45,6 +45,27 @@ function relTime(value) {
 }
 const pct = (n) => `${Math.round(n)}%`;
 
+/** ساعة:دقيقة بتوقيت القاهرة من أي تاريخ ISO */
+function hhmm(value) {
+  const d = new Date(value);
+  if (isNaN(d)) return '';
+  return new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: TZ }).format(d);
+}
+/** يحوّل تاريخ وساعة بتوقيت القاهرة إلى ISO UTC */
+function isoFromCairo(dateStr, timeStr) {
+  const guess = new Date(`${dateStr}T${(timeStr || '18:00')}:00Z`);
+  if (isNaN(guess)) return new Date().toISOString();
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: TZ, timeZoneName: 'longOffset' }).formatToParts(guess);
+  const tzn = (parts.find((p) => p.type === 'timeZoneName') || {}).value || 'GMT+02:00';
+  const m = /GMT([+-])(\d{2}):(\d{2})/.exec(tzn);
+  const off = m ? (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3])) : 120;
+  return new Date(guess.getTime() - off * 60000).toISOString();
+}
+/** تاريخ اليوم بتوقيت القاهرة YYYY-MM-DD */
+function todayCairo() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+
 /** جمع عربي مبسّط: [مفرد، مثنى، 3-10، 11+] */
 function plural(n, forms) {
   const [one, two, few, many] = forms;
@@ -210,6 +231,6 @@ function fmtNum(n) {
 }
 
 export {
-  esc, fmtDate, fmtDateShort, fmtTime, fmtDateTime, relTime, pct, fmtNum, plural,
+  esc, fmtDate, fmtDateShort, fmtTime, fmtDateTime, relTime, pct, fmtNum, plural, hhmm, isoFromCairo, todayCairo,
   icon, layout, navFor, roleLabel, logoMark, statTile, statusChip, avatar, emptyState, sectionHead, scoreRing, BRAND,
 };
