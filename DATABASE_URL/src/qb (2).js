@@ -269,6 +269,21 @@ ALTER TABLE exams ADD COLUMN IF NOT EXISTS total_marks INTEGER NOT NULL DEFAULT 
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS note TEXT;
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS wa_sent_at TEXT;
 ALTER TABLE attempts ADD COLUMN IF NOT EXISTS wa_sent_at TEXT;
+ALTER TABLE students ADD COLUMN IF NOT EXISTS paid_until TEXT;
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS fee INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS payments (
+  id BIGSERIAL PRIMARY KEY,
+  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  amount INTEGER NOT NULL DEFAULT 0,
+  method TEXT NOT NULL DEFAULT 'cash',
+  months INTEGER NOT NULL DEFAULT 1,
+  paid_at TEXT NOT NULL,
+  note TEXT,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payments_student ON payments(student_id, paid_at);
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS wa_sent_at TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_exam_student ON attempts(exam_id, student_id);
 CREATE TABLE IF NOT EXISTS outbox (
   id BIGSERIAL PRIMARY KEY,
@@ -914,8 +929,8 @@ function studentFormPageView({ ctx, student, parents, classes, cls, error }) {
   return layout({ user: ctx.user, active: '/t/students', title: 'طالب', body, unread: ctx.unread, flash: ctx.flash });
 }
 
-function studentDetailPageView({ ctx, student, attendance, grades, stats }) {
-  const body = `
+function studentDetailBodyView({ ctx, student, attendance, grades, stats }) {
+  return `
   ${tHead(student.name, `${student.code} · ${student.class_name}`, back('/t/students', 'الطلبة'))}
 
   <div class="hero-mini">
@@ -981,7 +996,10 @@ function studentDetailPageView({ ctx, student, attendance, grades, stats }) {
         ${scoreRing(g.score, g.total_marks)}
       </div>`).join('') : `<div class="muted small center">مفيش درجات لسه</div>`}
   </div>`;
-  return layout({ user: ctx.user, active: '/t/students', title: student.name, body, unread: ctx.unread, flash: ctx.flash });
+}
+
+function studentDetailPageView({ ctx, student, attendance, grades, stats }) {
+  return layout({ user: ctx.user, active: '/t/students', title: student.name, body: studentDetailBody({ ctx, student, attendance, grades, stats }), unread: ctx.unread, flash: ctx.flash });
 }
 
 /* ==================== الدروس ==================== */
@@ -1354,9 +1372,10 @@ function sHead(title, sub, action = '') {
   </div>`;
 }
 
-function studentHomeView({ ctx, me, stats, nextLesson, grades, attendance, lessons }) {
+function studentHomeView({ ctx, me, stats, nextLesson, grades, attendance, lessons, sub }) {
   const body = `
   ${sHead(`أهلاً ${me.name.split(' ')[0]}`, `${me.class_name} · ${me.code}`)}
+  ${sub && sub.expired ? `<div class="flash flash-err">${icon('alert')}<span>اشتراكك منتهي — كلم أ / فارس المزين عشان تجدد، والدروس والامتحانات هتفتح تاني.</span></div>` : (sub && sub.days != null && sub.days <= 5 ? `<div class="flash flash-ok" style="background:#FFF7E6;color:#7A5A00;border-color:#F0D9A0">${icon('clock')}<span>اشتراكك باقي فيه ${sub.days} يوم.</span></div>` : '')}
   ${nextLesson ? `
     <section class="hero">
       <div class="hero-eyebrow">${icon('video')} آخر درس نزل</div>
@@ -1727,7 +1746,7 @@ function homeFor(user) {
 /* ---------------- الصفوف (المجموعات) ---------------- */
 async function teacherClasses(userId) {
   return await q.all(`
-    SELECT g.id, g.name, g.grade_id, g.subject_id, gr.name AS level, st.name AS stage, s.name AS subject_name
+    SELECT g.id, g.name, g.grade_id, g.subject_id, g.fee, gr.name AS level, st.name AS stage, s.name AS subject_name
     FROM groups g
     JOIN grades gr ON gr.id = g.grade_id
     JOIN stages st ON st.id = gr.stage_id
@@ -1993,7 +2012,7 @@ async function createStudent(request, user) {
 async function studentDetailPage(request, user, id) {
   const ctx = await ctxFor(request, user);
   const student = await q.get(`
-    SELECT st.id, st.code, st.parent_id, u.name, u.email, u.phone,
+    SELECT st.id, st.code, st.parent_id, st.paid_until, u.name, u.email, u.phone,
       g.name AS class_name, gr.name AS level, pu.name AS parent_name, pu.email AS parent_email, pu.phone AS parent_phone
     FROM students st JOIN users u ON u.id = st.user_id
     LEFT JOIN groups g ON g.id = st.group_id AND g.teacher_id = ?
@@ -2010,13 +2029,18 @@ async function studentDetailPage(request, user, id) {
       COALESCE(NULLIF(e.total_marks,0), a.total) AS total_marks
     FROM attempts a JOIN exams e ON e.id = a.exam_id WHERE a.student_id = ? AND a.status = 'graded'
     ORDER BY COALESCE(e.opens_at, e.created_at) DESC`, id);
+  const payRows = await q.all('SELECT id, amount, method, months, paid_at, wa_sent_at FROM payments WHERE student_id = ? ORDER BY id DESC LIMIT 5', id);
+  const sub = subState(student.paid_until);
   const st = await attendanceStats(id);
   const stats = {
     attPct: st.attPct, absentCount: st.absent, sessionsCount: st.total,
     avg: grades.length ? Math.round((grades.reduce((s2, g) => s2 + Number(g.score), 0) / grades.length) * 10) / 10 : 0,
     avgTotal: grades.length ? Math.round(Number(grades[0].total_marks || 20)) : 20,
   };
-  return studentDetailPageView({ ctx, student: { ...student, class_name: student.class_name || 'بدون صف' }, attendance, grades, stats });
+  return layout({
+    user, active: '/t/students', title: student.name, unread: ctx.unread,
+    body: subscriptionCard({ student, sub, payRows }) + studentDetailBodyView({ ctx, student: { ...student, class_name: student.class_name || 'بدون صف' }, attendance, grades, stats }),
+  });
 }
 
 async function studentEditPage(request, user, id, url) {
@@ -2117,6 +2141,14 @@ async function classesPage(request, user, url) {
         <span class="chip chip-muted">${counts[c.id].lessons} درس</span>
         <span class="chip chip-muted">${counts[c.id].sessions} حصة</span>
       </div>
+      <form method="post" action="/t/classes/${c.id}/fee" class="flex mt-12" style="gap:8px;align-items:flex-end">
+        <div class="field" style="margin:0;flex:1">
+          <label for="fee${c.id}">مصاريف الشهر (ج)</label>
+          <input class="input" id="fee${c.id}" name="fee" type="number" min="0" step="10" value="${Number(c.fee) || 0}">
+        </div>
+        <button class="btn btn-outline btn-sm" type="submit">حفظ</button>
+        <a class="btn btn-soft btn-sm" href="/t/payments?class=${c.id}">الاشتراكات</a>
+      </form>
     </div>`).join('')}
   ${sectionHead('صف جديد')}
   <form class="form-card" method="post" action="/t/classes">
@@ -2133,6 +2165,12 @@ async function classesPage(request, user, url) {
     <button class="btn btn-primary btn-block" type="submit">${icon('plus')} إنشاء الصف</button>
   </form>`;
   return layout({ user, active: '/t/classes', title: 'الصفوف', body, unread: ctx.unread, flash: ctx.flash });
+}
+
+async function setClassFee(request, user, id) {
+  const b = await formBody(request);
+  await q.run('UPDATE groups SET fee = ? WHERE id = ? AND teacher_id = ?', Math.max(0, Number(b.fee) || 0), id, user.id);
+  return redirect('/t/classes?ok=' + encodeURIComponent('اتحفظت مصاريف الشهر'));
 }
 
 async function createClass(request, user) {
@@ -2467,7 +2505,7 @@ async function outboxDetailPage(request, user, id) {
 
 /* ---------------- الطالب ---------------- */
 async function myStudent(userId) {
-  return await q.get(`SELECT st.id, st.code, st.group_id, u.name, g.name AS class_name, s.name AS subject_name
+  return await q.get(`SELECT st.id, st.code, st.group_id, st.paid_until, u.name, g.name AS class_name, s.name AS subject_name
     FROM students st JOIN users u ON u.id = st.user_id
     LEFT JOIN groups g ON g.id = st.group_id LEFT JOIN subjects s ON s.id = g.subject_id
     WHERE st.user_id = ?`, userId);
@@ -2485,10 +2523,20 @@ async function studentAttendanceRows(studentId) {
     JOIN class_sessions cs ON cs.id = a.session_id WHERE a.student_id = ? ORDER BY cs.starts_at DESC`, studentId);
 }
 
+function lockedPage(user, ctx, me) {
+  return layout({
+    user, active: '', title: 'الاشتراك', unread: ctx.unread,
+    body: `<div class="empty"><span class="empty-ic">${icon('alert')}</span>
+      <p>اشتراكك منتهي</p>
+      <small>كلم أ / فارس المزين عشان تجدد الاشتراك، وبعدها الدروس والامتحانات هتفتح تاني.</small></div>`,
+  });
+}
+
 async function studentHomePage(request, user) {
   const ctx = await ctxFor(request, user);
   const me = await myStudent(user.id);
   if (!me) return notFound(user);
+  const sub = subState(me.paid_until);
   const lessons = await q.all(`SELECT l.id, l.title, l.ord AS order_index, l.created_at AS published_at, l.video_url,
     (SELECT name FROM subjects WHERE id = (SELECT subject_id FROM groups WHERE id = l.group_id)) AS subject_name
     FROM lessons l WHERE l.group_id = ? AND l.published = 1 ORDER BY l.ord DESC`, me.group_id);
@@ -2501,7 +2549,7 @@ async function studentHomePage(request, user) {
     avg: grades.length ? Math.round((grades.reduce((s2, g) => s2 + Number(g.score), 0) / grades.length) * 10) / 10 : 0,
     avgTotal: grades.length ? Math.round(Number(grades[0].total_marks || 20)) : 20,
   };
-  return studentHomeView({ ctx, me, stats, nextLesson: mapped[0] || null, grades, attendance, lessons: mapped });
+  return studentHomeView({ ctx, me, stats, nextLesson: mapped[0] || null, grades, attendance, lessons: mapped, sub });
 }
 
 async function studentLessonsPage(request, user) {
@@ -2519,6 +2567,7 @@ async function studentLessonPage(request, user, id) {
   const ctx = await ctxFor(request, user);
   const me = await myStudent(user.id);
   if (!me) return notFound(user);
+  if (subState(me.paid_until).expired) return lockedPage(user, ctx, me);
   const lesson = await q.get(`SELECT l.*, l.ord AS order_index, l.body AS description,
     (SELECT name FROM subjects WHERE id = (SELECT subject_id FROM groups WHERE id = l.group_id)) AS subject_name
     FROM lessons l WHERE l.id = ? AND l.group_id = ? AND l.published = 1`, id, me.group_id);
@@ -2807,6 +2856,7 @@ async function studentExamPage(request, user, id, url) {
   const ctx = await ctxFor(request, user);
   const me = await myStudent(user.id);
   if (!me) return notFound(user);
+  if (subState(me.paid_until).expired) return lockedPage(user, ctx, me);
   const exam = await q.get('SELECT * FROM exams WHERE id = ? AND group_id = ? AND published = 1', id, me.group_id);
   if (!exam) return notFound(user);
   const done = await q.get("SELECT * FROM attempts WHERE exam_id = ? AND student_id = ? AND status = 'graded'", id, me.id);
@@ -2907,6 +2957,180 @@ async function studentExamResult(request, user, id) {
   return layout({ user, active: '/s/grades', title: 'النتيجة', body, unread: ctx.unread, flash: ctx.flash });
 }
 
+
+/* ==================== الاشتراكات والمدفوعات ==================== */
+const PAY_METHODS = { cash: 'كاش', vodafone: 'فودافون كاش', instapay: 'إنستاباي' };
+
+function addMonths(dateISO, months) {
+  const d = new Date(dateISO + 'T12:00:00Z');
+  const day = d.getUTCDate();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + months);
+  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, last));
+  return d.toISOString().slice(0, 10);
+}
+
+function subState(paidUntil) {
+  if (!paidUntil) return { label: 'مفيش اشتراك مسجل', tone: 'chip-muted', expired: false, days: null };
+  const today = todayCairo();
+  const diff = Math.round((new Date(paidUntil + 'T12:00:00Z') - new Date(today + 'T12:00:00Z')) / 86400000);
+  if (diff < 0) return { label: `منتهي من ${Math.abs(diff)} يوم`, tone: 'chip-bad', expired: true, days: diff };
+  if (diff <= 5) return { label: `باقي ${diff} يوم`, tone: 'chip-warn', expired: false, days: diff };
+  return { label: `ساري لحد ${paidUntil}`, tone: 'chip-ok', expired: false, days: diff };
+}
+
+async function recordPayment(user, studentId, { amount, method, months, note }) {
+  const st = await q.get('SELECT id, paid_until FROM students WHERE id = ?', studentId);
+  if (!st) return null;
+  const today = todayCairo();
+  const base = st.paid_until && st.paid_until > today ? st.paid_until : today;
+  const newUntil = addMonths(base, Math.max(1, Number(months) || 1));
+  await q.run('INSERT INTO payments (student_id, amount, method, months, paid_at, note, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)',
+    studentId, Number(amount) || 0, PAY_METHODS[method] ? method : 'cash', Number(months) || 1, today, note || null, user.id, nowISO());
+  await q.run('UPDATE students SET paid_until = ? WHERE id = ?', newUntil, studentId);
+  return newUntil;
+}
+
+function receiptText({ name, amount, paidAt, groupName }) {
+  const d = new Date(paidAt + 'T12:00:00Z');
+  const day = new Intl.DateTimeFormat('ar-EG', { day: 'numeric', month: 'long', timeZone: 'UTC' }).format(d);
+  const time = new Intl.DateTimeFormat('ar-EG', { hour: 'numeric', minute: '2-digit', timeZone: 'Africa/Cairo' }).format(new Date());
+  return `حضرتك، تم تسجيل دفع ${day} لـ ${name} بمبلغ ${amount} جنيه${groupName ? ' — ' + groupName : ''}، بتاريخ ${day} الساعة ${time}. أ / فارس المزين`;
+}
+
+async function markPaymentSent(request, user, studentId, payId) {
+  const row = await q.get(`SELECT p.id FROM payments p JOIN students st ON st.id = p.student_id
+    JOIN groups g ON g.id = st.group_id WHERE p.id = ? AND st.id = ? AND g.teacher_id = ?`, payId, studentId, user.id);
+  if (!row) return notFound(user);
+  await q.run('UPDATE payments SET wa_sent_at = ? WHERE id = ?', nowISO(), payId);
+  return redirect(`/t/students/${studentId}?ok=` + encodeURIComponent('اتسجل إن إيصال الواتساب اتبعت'));
+}
+
+async function payStudent(request, user, id) {
+  const b = await formBody(request);
+  const owned = await q.get(`SELECT st.id FROM students st JOIN groups g ON g.id = st.group_id WHERE st.id = ? AND g.teacher_id = ?`, id, user.id);
+  if (!owned) return notFound(user);
+  const until = await recordPayment(user, id, { amount: b.amount, method: b.method, months: b.months, note: b.note });
+  return redirect(`/t/students/${id}?ok=` + encodeURIComponent(`اتسجل الدفع — الاشتراك ساري لحد ${until}`));
+}
+
+async function quickPay(request, user, id, url) {
+  const st = await q.get(`SELECT st.id, st.paid_until, g.fee FROM students st JOIN groups g ON g.id = st.group_id
+    WHERE st.id = ? AND g.teacher_id = ?`, id, user.id);
+  if (!st) return notFound(user);
+  if (!Number(st.fee)) {
+    return redirect(`/t/payments?${url.searchParams.get('class') ? 'class=' + url.searchParams.get('class') + '&' : ''}err=` + encodeURIComponent('حدّد مصاريف الشهر للصف الأول من صفحة الصفوف'));
+  }
+  const until = await recordPayment(user, id, { amount: st.fee, method: 'cash', months: 1 });
+  const cls = url.searchParams.get('class');
+  return redirect(`/t/payments?${cls ? 'class=' + cls + '&' : ''}ok=` + encodeURIComponent(`اتسجل الدفع — ساري لحد ${until}`));
+}
+
+async function paymentsPage(request, user, url) {
+  const ctx = await ctxFor(request, user,
+    url.searchParams.get('ok') ? { type: 'ok', text: url.searchParams.get('ok') }
+      : (url.searchParams.get('err') ? { type: 'err', text: url.searchParams.get('err') } : null));
+  const { classes, cls } = await classCtx(user, url);
+  const rows = cls ? await q.all(`
+    SELECT st.id, st.code, st.paid_until, u.name, pu.name AS parent_name, pu.phone AS parent_phone,
+      (SELECT COALESCE(SUM(amount),0)::int FROM payments p WHERE p.student_id = st.id AND left(p.paid_at, 7) = ?) AS paid_this_month,
+      (SELECT MAX(paid_at) FROM payments p WHERE p.student_id = st.id) AS last_paid,
+      (SELECT p.id FROM payments p WHERE p.student_id = st.id ORDER BY p.id DESC LIMIT 1) AS last_pay_id,
+      (SELECT p.wa_sent_at FROM payments p WHERE p.student_id = st.id ORDER BY p.id DESC LIMIT 1) AS last_wa,
+      (SELECT p.amount FROM payments p WHERE p.student_id = st.id ORDER BY p.id DESC LIMIT 1) AS last_amount,
+      (SELECT p.paid_at FROM payments p WHERE p.student_id = st.id ORDER BY p.id DESC LIMIT 1) AS last_pay_at
+    FROM students st JOIN users u ON u.id = st.user_id
+    LEFT JOIN users pu ON pu.id = st.parent_id
+    WHERE st.group_id = ? ORDER BY u.name`, todayCairo().slice(0, 7), cls.id) : [];
+  const list = rows.map((r) => ({ ...r, state: subState(r.paid_until) }));
+  const paidCount = list.filter((r) => Number(r.paid_this_month) > 0).length;
+  const total = list.reduce((a, r) => a + Number(r.paid_this_month), 0);
+  const body = `
+  <div class="page-head">
+    <div><div class="eyebrow">${esc(cls ? cls.name + ' · ' + cls.subject_name : '')}</div><h1>الاشتراكات</h1></div>
+    <a class="btn btn-outline btn-sm" href="/t/classes">${icon('arrow')}الصفوف</a>
+  </div>
+  ${classBarHtml(classes, cls && cls.id)}
+  <div class="stat-grid mb-12">
+    ${statTile({ label: 'دفعوا الشهر ده', value: `${paidCount} / ${list.length}`, icon: 'check', tone: 'gold' })}
+    ${statTile({ label: 'المتاخرين', value: list.length - paidCount, icon: 'alert', tone: list.length - paidCount ? 'bad' : '' })}
+    ${statTile({ label: 'المحصّل', value: `${fmtNum(total)} ج`, icon: 'chart' })}
+    ${statTile({ label: 'مصاريف الشهر', value: `${fmtNum(cls && cls.fee ? cls.fee : 0)} ج`, icon: 'target' })}
+  </div>
+  ${list.length ? list.map((r) => `
+    <div class="card mb-12">
+      <div class="between">
+        <div class="flex" style="min-width:0">
+          ${avatar(r.name)}
+          <div class="row-main">
+            <div class="row-title">${esc(r.name)}</div>
+            <div class="row-sub">${esc(r.code)}${r.last_paid ? ' · آخر دفع ' + esc(r.last_paid) : ' · مفيش دفع'}</div>
+          </div>
+        </div>
+        <span class="chip ${r.state.tone}">${esc(r.state.label)}</span>
+      </div>
+      <div class="flex wrap mt-12" style="gap:8px">
+        <form method="post" action="/t/payments/${r.id}/quick${cls ? '?class=' + cls.id : ''}" class="inline-form">
+          <button class="btn btn-primary btn-sm" type="submit">${icon('check')} دفع الشهر${cls && cls.fee ? ' (' + fmtNum(cls.fee) + ' ج)' : ''}</button>
+        </form>
+        ${Number(r.paid_this_month) > 0 ? `<span class="chip chip-ok">دفع ${fmtNum(r.paid_this_month)} ج</span>` : ''}
+        ${r.last_pay_id && Number(r.paid_this_month) > 0 ? (r.last_wa ? `<span class="chip chip-ok">${icon('check')} الإيصال اتبعت</span>` : (r.parent_phone ? `<a class="btn btn-soft btn-sm" href="${waLink(r.parent_phone, receiptText({ name: r.name, amount: r.last_amount, paidAt: r.last_pay_at, groupName: cls ? cls.name : '' }))}" target="_blank" rel="noopener">${icon('bell')} إيصال واتساب</a><form method="post" action="/t/students/${r.id}/pay/${r.last_pay_id}/wa" class="inline-form"><button class="btn btn-outline btn-sm" type="submit">تم</button></form>` : '')) : ''}
+        ${r.parent_phone ? `<a class="btn btn-soft btn-sm" href="${waLink(r.parent_phone, `حضرتك، اشتراك ${r.name} في ${cls ? cls.name : ''} لسه مستحق. أ / فارس المزين`)}" target="_blank" rel="noopener">${icon('bell')} واتساب</a>` : ''}
+        <a class="btn btn-outline btn-sm" href="/t/students/${r.id}">فتح الطالب</a>
+      </div>
+    </div>`).join('') : emptyState('مفيش طلبة في الصف ده', 'ضيف طلبة الأول')}`;
+  return layout({ user, active: '/t/students', title: 'الاشتراكات', body, unread: ctx.unread, flash: ctx.flash });
+}
+
+function classBarHtml(classes, currentId) {
+  if (!classes || !classes.length) return '';
+  return `<div class="classbar" role="tablist" aria-label="الصفوف">
+    ${classes.map((c) => `<a class="classpill ${Number(c.id) === Number(currentId) ? 'is-on' : ''}" href="/t/payments?class=${c.id}">${esc(c.name)}</a>`).join('')}
+  </div>`;
+}
+
+function subscriptionCard({ student, sub, payRows }) {
+  return `
+  <div class="card mb-12" style="border-color:${sub.expired ? 'rgba(175,42,34,.5)' : 'var(--line)'}">
+    <div class="between">
+      <div>
+        <div class="row-title">${icon('target')} الاشتراك</div>
+        <div class="row-sub">${esc(sub.label)}${student.paid_until ? ' · لحد ' + esc(student.paid_until) : ''}</div>
+      </div>
+      <span class="chip ${sub.tone}">${sub.expired ? 'منتهي' : student.paid_until ? 'ساري' : 'غير مسجل'}</span>
+    </div>
+    <form method="post" action="/t/students/${student.id}/pay" class="mt-12">
+      <div class="field-row">
+        <div class="field"><label for="amount">المبلغ (ج)</label>
+          <input class="input" id="amount" name="amount" type="number" min="0" step="5" placeholder="150" required></div>
+        <div class="field"><label for="months">عدد الشهور</label>
+          <input class="input" id="months" name="months" type="number" min="1" max="12" value="1"></div>
+      </div>
+      <div class="field"><label for="method">طريقة الدفع</label>
+        <select id="method" name="method">
+          <option value="cash">كاش</option>
+          <option value="vodafone">فودافون كاش</option>
+          <option value="instapay">إنستاباي</option>
+        </select></div>
+      <button class="btn btn-primary btn-block" type="submit">${icon('check')} سجّل الدفع</button>
+    </form>
+    ${payRows.length ? `<div class="mt-12">
+      <div class="tiny muted" style="font-weight:700;margin-bottom:6px">آخر المدفوعات</div>
+      ${payRows.map((p, i) => `<div style="padding:8px 0;border-top:1px dashed var(--line)">
+        <div class="between">
+          <span class="tiny">${esc(p.paid_at)} · ${esc(PAY_METHODS[p.method] || p.method)}${Number(p.months) > 1 ? ' · ' + p.months + ' شهور' : ''}</span>
+          <span class="small" style="font-weight:800">${fmtNum(p.amount)} ج</span>
+        </div>
+        ${i === 0 ? `<div class="flex mt-8" style="gap:8px">
+          ${p.wa_sent_at ? `<span class="chip chip-ok">${icon('check')} الإيصال اتبعت</span>` : (student.parent_phone ? `<a class="btn btn-soft btn-sm" href="${waLink(student.parent_phone, receiptText({ name: student.name, amount: p.amount, paidAt: p.paid_at, groupName: student.class_name }))}" target="_blank" rel="noopener">${icon('bell')} إرسال الإيصال واتساب</a>
+          <form method="post" action="/t/students/${student.id}/pay/${p.id}/wa" class="inline-form"><button class="btn btn-outline btn-sm" type="submit">تم</button></form>` : `<span class="chip chip-muted">مفيش رقم ولي أمر</span>`)}
+        </div>` : ''}
+      </div>`).join('')}
+    </div>` : ''}
+  </div>`;
+}
+
 /* ---------------- 404 ---------------- */
 function notFound(user) {
   return html(layout({
@@ -2984,6 +3208,7 @@ async function handle(request) {
     if (path === '/t' && method === 'GET') return page(await teacherHomePage(request, user, url));
     if (path === '/t/classes' && method === 'GET') return page(await classesPage(request, user, url));
     if (path === '/t/classes' && method === 'POST') return await createClass(request, user);
+    if ((m = /^\/t\/classes\/(\d+)\/fee$/.exec(path)) && method === 'POST') return await setClassFee(request, user, Number(m[1]));
     if (path === '/t/students' && method === 'GET') return page(await studentsPage(request, user, url));
     if (path === '/t/students' && method === 'POST') return await createStudent(request, user);
     if (path === '/t/students/new' && method === 'GET') return page(await newStudentPage(request, user, url));
@@ -3023,6 +3248,10 @@ async function handle(request) {
       await q.run('UPDATE attempts SET wa_sent_at = ? WHERE exam_id = ? AND student_id = ?', nowISO(), Number(m[1]), Number(m[2]));
       return redirect(`/t/exams/${m[1]}?ok=` + encodeURIComponent('اتسجل إن رسالة الواتساب اتبعتت'));
     }
+    if (path === '/t/payments' && method === 'GET') return page(await paymentsPage(request, user, url));
+    if ((m = /^\/t\/payments\/(\d+)\/quick$/.exec(path)) && method === 'POST') return await quickPay(request, user, Number(m[1]), url);
+    if ((m = /^\/t\/students\/(\d+)\/pay$/.exec(path)) && method === 'POST') return await payStudent(request, user, Number(m[1]));
+    if ((m = /^\/t\/students\/(\d+)\/pay\/(\d+)\/wa$/.exec(path)) && method === 'POST') return await markPaymentSent(request, user, Number(m[1]), Number(m[2]));
     if (path === '/t/questions' && method === 'GET') return page(await questionsPage(request, user, url));
     if (path === '/t/questions' && method === 'POST') return await createQuestion(request, user);
     if ((m = /^\/t\/questions\/(\d+)\/delete$/.exec(path)) && method === 'POST') return await deleteQuestion(request, user, Number(m[1]));
