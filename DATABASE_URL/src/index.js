@@ -1,1 +1,1 @@
-export { default } from './index (6).js';
+export { default } from './wa (2).js';
