@@ -271,6 +271,10 @@ ALTER TABLE attendance ADD COLUMN IF NOT EXISTS wa_sent_at TEXT;
 ALTER TABLE attempts ADD COLUMN IF NOT EXISTS wa_sent_at TEXT;
 ALTER TABLE students ADD COLUMN IF NOT EXISTS paid_until TEXT;
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS fee INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS invite_code TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE students ADD COLUMN IF NOT EXISTS approved INTEGER NOT NULL DEFAULT 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_invite ON groups(invite_code) WHERE invite_code IS NOT NULL;
 CREATE TABLE IF NOT EXISTS payments (
   id BIGSERIAL PRIMARY KEY,
   student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
@@ -939,6 +943,7 @@ function studentDetailBodyView({ ctx, student, attendance, grades, stats }) {
       <strong>${esc(student.name)}</strong>
       <small>${esc(student.phone || 'مفيش رقم')} · ${esc(student.email || '')}</small>
     </div>
+    <a class="btn btn-ghost btn-sm" href="/t/students/${student.id}/login">${icon('user')} بيانات الدخول</a>
     <a class="btn btn-ghost btn-sm" href="/t/students/${student.id}/edit">${icon('edit')} تعديل</a>
   </div>
 
@@ -1746,7 +1751,7 @@ function homeFor(user) {
 /* ---------------- الصفوف (المجموعات) ---------------- */
 async function teacherClasses(userId) {
   return await q.all(`
-    SELECT g.id, g.name, g.grade_id, g.subject_id, gr.name AS level, st.name AS stage, s.name AS subject_name
+    SELECT g.id, g.name, g.grade_id, g.subject_id, g.fee, g.invite_code, gr.name AS level, st.name AS stage, s.name AS subject_name
     FROM groups g
     JOIN grades gr ON gr.id = g.grade_id
     JOIN stages st ON st.id = gr.stage_id
@@ -1867,10 +1872,14 @@ async function studentsPage(request, user, url) {
     WHERE g.teacher_id = ? AND (? = '' OR u.name LIKE ? OR st.code LIKE ?)
     ORDER BY st.id`, user.id, search, like, like);
   const students = rows.map((r) => ({ ...r, att_pct: Number(r.total) ? Math.round((Number(r.present) / Number(r.total)) * 100) : 0 }));
+  const pending = await q.all(`
+    SELECT st.id, st.code, u.name, u.phone, g.name AS class_name
+    FROM students st JOIN users u ON u.id = st.user_id JOIN groups g ON g.id = st.group_id
+    WHERE g.teacher_id = ? AND st.approved = 0 ORDER BY st.id`, user.id);
   const added = url.searchParams.get('ok');
   const n = url.searchParams.get('n') || '';
   const flash = added ? { type: 'ok', text: n ? `اتضاف ${added} — الإجمالي في الجلسة ${n}` : `اتضاف ${added}` } : null;
-  return studentsPageView({ ctx: { ...ctx, flash }, classes, cls, students, q: search });
+  return page(studentsPageView({ ctx: { ...ctx, flash }, classes, cls, students, q: search }) + pendingBlock(pending));
 }
 
 async function newStudentPage(request, user, url) {
@@ -1999,8 +2008,8 @@ async function createStudent(request, user) {
   const nextNum = last && /(\d+)$/.test(last.code) ? Number(/(\d+)$/.exec(last.code)[1]) + 1 : 1001;
   const code = `FAR-${nextNum}`;
   const pw = await hashPassword('123456');
-  const u = await q.run('INSERT INTO users (role,name,email,phone,password_hash,salt,created_at) VALUES (?,?,?,?,?,?,?)',
-    'student', name, `${code.toLowerCase()}@alfaris.demo`, (b.phone || '').trim() || null, pw.hash, pw.salt, nowISO());
+  const u = await q.run('INSERT INTO users (role,name,email,phone,password_hash,salt,created_at,must_change_password) VALUES (?,?,?,?,?,?,?,?)',
+    'student', name, `${code.toLowerCase()}@alfaris.demo`, (b.phone || '').trim() || null, pw.hash, pw.salt, nowISO(), 1);
   await q.run('INSERT INTO students (user_id, group_id, code, parent_id, joined_at) VALUES (?,?,?,?,?)',
     u.meta.last_row_id, groupId, code, parentId, nowISO());
 
@@ -2110,7 +2119,7 @@ async function updateStudent(request, user, id) {
 /* ---------------- الصفوف والمواد ---------------- */
 async function classesPage(request, user, url) {
   const ctx = await ctxFor(request, user, url.searchParams.get('ok') ? { type: 'ok', text: 'اتعمل الصف' } : null);
-  const classes = await ensureClass(user);
+  const classes = await ensureInvite(await ensureClass(user));
   const grades = await q.all(`SELECT gr.id, gr.name, st.name AS stage FROM grades gr JOIN stages st ON st.id = gr.stage_id ORDER BY st.ord, gr.ord`);
   const subjects = await q.all('SELECT * FROM subjects ORDER BY id');
   const counts = {};
@@ -2141,6 +2150,22 @@ async function classesPage(request, user, url) {
         <span class="chip chip-muted">${counts[c.id].lessons} درس</span>
         <span class="chip chip-muted">${counts[c.id].sessions} حصة</span>
       </div>
+      ${c.invite_code ? `<div class="card card-tight mt-12" style="background:#FFFDF6">
+        <div class="tiny muted" style="font-weight:700;margin-bottom:6px">لينك تسجيل الطلبة</div>
+        <div class="tiny mono" dir="ltr" style="word-break:break-all">${BASE_URL}/join/${esc(c.invite_code)}</div>
+        <div class="flex mt-8" style="gap:8px">
+          <a class="btn btn-soft btn-sm" href="${waLink('', '') || '#'}" onclick="navigator.clipboard&&navigator.clipboard.writeText('${BASE_URL}/join/${esc(c.invite_code)}');return false;">نسخ</a>
+          <span class="tiny muted">انشر اللينك في جروب الطلبة — الطالب يسجل والطلب يستنى موافقتك.</span>
+        </div>
+      </div>` : ''}
+      <form method="post" action="/t/classes/${c.id}/fee" class="flex mt-12" style="gap:8px;align-items:flex-end">
+        <div class="field" style="margin:0;flex:1">
+          <label for="fee${c.id}">مصاريف الشهر (ج)</label>
+          <input class="input" id="fee${c.id}" name="fee" type="number" min="0" step="10" value="${Number(c.fee) || 0}">
+        </div>
+        <button class="btn btn-outline btn-sm" type="submit">حفظ</button>
+        <a class="btn btn-soft btn-sm" href="/t/payments?class=${c.id}">الاشتراكات</a>
+      </form>
     </div>`).join('')}
   ${sectionHead('صف جديد')}
   <form class="form-card" method="post" action="/t/classes">
@@ -2157,6 +2182,12 @@ async function classesPage(request, user, url) {
     <button class="btn btn-primary btn-block" type="submit">${icon('plus')} إنشاء الصف</button>
   </form>`;
   return layout({ user, active: '/t/classes', title: 'الصفوف', body, unread: ctx.unread, flash: ctx.flash });
+}
+
+async function setClassFee(request, user, id) {
+  const b = await formBody(request);
+  await q.run('UPDATE groups SET fee = ? WHERE id = ? AND teacher_id = ?', Math.max(0, Number(b.fee) || 0), id, user.id);
+  return redirect('/t/classes?ok=' + encodeURIComponent('اتحفظت مصاريف الشهر'));
 }
 
 async function createClass(request, user) {
@@ -3005,13 +3036,18 @@ async function quickPay(request, user, id, url) {
   const st = await q.get(`SELECT st.id, st.paid_until, g.fee FROM students st JOIN groups g ON g.id = st.group_id
     WHERE st.id = ? AND g.teacher_id = ?`, id, user.id);
   if (!st) return notFound(user);
+  if (!Number(st.fee)) {
+    return redirect(`/t/payments?${url.searchParams.get('class') ? 'class=' + url.searchParams.get('class') + '&' : ''}err=` + encodeURIComponent('حدّد مصاريف الشهر للصف الأول من صفحة الصفوف'));
+  }
   const until = await recordPayment(user, id, { amount: st.fee, method: 'cash', months: 1 });
   const cls = url.searchParams.get('class');
   return redirect(`/t/payments?${cls ? 'class=' + cls + '&' : ''}ok=` + encodeURIComponent(`اتسجل الدفع — ساري لحد ${until}`));
 }
 
 async function paymentsPage(request, user, url) {
-  const ctx = await ctxFor(request, user, url.searchParams.get('ok') ? { type: 'ok', text: url.searchParams.get('ok') } : null);
+  const ctx = await ctxFor(request, user,
+    url.searchParams.get('ok') ? { type: 'ok', text: url.searchParams.get('ok') }
+      : (url.searchParams.get('err') ? { type: 'err', text: url.searchParams.get('err') } : null));
   const { classes, cls } = await classCtx(user, url);
   const rows = cls ? await q.all(`
     SELECT st.id, st.code, st.paid_until, u.name, pu.name AS parent_name, pu.phone AS parent_phone,
@@ -3112,6 +3148,188 @@ function subscriptionCard({ student, sub, payRows }) {
   </div>`;
 }
 
+
+/* ==================== بيانات الدخول والتسجيل ==================== */
+const BASE_URL = 'https://alfaris.onrender.com';
+
+function inviteCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return out;
+}
+
+async function ensureInvite(classes) {
+  for (const c of classes) {
+    if (!c.invite_code) {
+      const code = inviteCode();
+      await q.run('UPDATE groups SET invite_code = ? WHERE id = ?', code, c.id);
+      c.invite_code = code;
+    }
+  }
+  return classes;
+}
+
+function loginInfoPage(request, user, id, url) {
+  return (async () => {
+    const ctx = await ctxFor(request, user);
+    const st = await q.get(`
+      SELECT st.id, st.code, st.paid_until, u.name, u.email, u.phone, u.must_change_password,
+        pu.name AS parent_name, pu.phone AS parent_phone, g.name AS class_name
+      FROM students st JOIN users u ON u.id = st.user_id
+      LEFT JOIN users pu ON pu.id = st.parent_id
+      LEFT JOIN groups g ON g.id = st.group_id AND g.teacher_id = ?
+      WHERE st.id = ?`, user.id, id);
+    if (!st) return notFound(user);
+    const loginEmail = st.email || `${String(st.code).toLowerCase()}@alfaris.demo`;
+    const defaultPw = Number(st.must_change_password) ? '123456' : '';
+    const lines = [
+      `بيانات الدخول على منصة سلسلة الفارس — أ / فارس المزين`,
+      `اللينك: ${BASE_URL}/login`,
+      `اسم الدخول: ${loginEmail}`,
+      st.phone ? `أو رقم الموبايل: ${st.phone}` : '',
+      defaultPw ? `كلمة السر: ${defaultPw}` : 'كلمة السر: اللي اخترتها بنفسك',
+      ``,
+      `ادخل وحدد كلمة سر جديدة أول مرة.`,
+    ].filter(Boolean).join('\n');
+    const target = st.phone || st.parent_phone || '';
+    const body = `
+    <div class="page-head">
+      <div><div class="eyebrow">${esc(st.code)} · ${esc(st.class_name || '')}</div><h1>بيانات الدخول</h1></div>
+      <a class="btn btn-outline btn-sm" href="/t/students/${st.id}">${icon('arrow')}رجوع</a>
+    </div>
+    <div class="card mb-12">
+      <div class="kv"><span>الطالب</span><span>${esc(st.name)}</span></div>
+      <div class="kv"><span>لينك الدخول</span><span dir="ltr" class="mono tiny">${BASE_URL}/login</span></div>
+      <div class="kv"><span>اسم الدخول</span><span dir="ltr" class="mono">${esc(loginEmail)}</span></div>
+      ${st.phone ? `<div class="kv"><span>أو الموبايل</span><span dir="ltr" class="mono">${esc(st.phone)}</span></div>` : ''}
+      <div class="kv"><span>كلمة السر</span><span>${defaultPw ? `<span class="mono">${defaultPw}</span> <span class="tiny muted">(افتراضية — الطالب يغيرها أول دخول)</span>` : '<span class="chip chip-ok">غيّرها بنفسه</span>'}</span></div>
+    </div>
+    ${defaultPw ? `<div class="flash flash-ok">${icon('alert')}<span>الطالب بيدخل بـ ${esc(loginEmail)} وكلمة السر 123456، وأول ما يدخل هيتطلب منه يحدد كلمة سر جديدة.</span></div>` : ''}
+    <div class="card mb-12">
+      <div class="small" style="font-weight:700;margin-bottom:10px">ابعت البيانات</div>
+      ${target ? `<a class="btn btn-soft btn-block mb-8" href="${waLink(target, lines)}" target="_blank" rel="noopener">${icon('bell')} واتساب للطالب${st.phone ? '' : ' (على رقم ولي الأمر)'}</a>` : ''}
+      ${st.parent_phone && st.phone ? `<a class="btn btn-soft btn-block" href="${waLink(st.parent_phone, lines)}" target="_blank" rel="noopener">${icon('bell')} واتساب لولي الأمر</a>` : ''}
+      ${!target ? `<div class="tiny muted">مفيش رقم موبايل للطالب ولا لولي أمره — ضيف رقم من صفحة الطالب.</div>` : ''}
+    </div>`;
+    return layout({ user, active: '/t/students', title: 'بيانات الدخول', body, unread: ctx.unread });
+  })();
+}
+
+async function passwordPage(request, user, url) {
+  const ctx = await ctxFor(request, user, url.searchParams.get('err') ? { type: 'err', text: url.searchParams.get('err') } : null);
+  const must = Number(user.must_change_password) === 1;
+  const body = `
+  <div class="page-head"><div><div class="eyebrow">${must ? 'أول دخول' : 'الأمان'}</div><h1>كلمة السر</h1></div></div>
+  ${must ? `<p class="small muted mb-12" style="margin-top:-8px">حدد كلمة سر خاصة بيك بدل الافتراضية، وبعدها ادخل بيها في أي وقت.</p>` : ''}
+  <form class="form-card" method="post" action="/password">
+    <div class="field"><label for="password">كلمة السر الجديدة</label>
+      <input class="input" id="password" name="password" type="password" minlength="6" required autofocus>
+      <span class="hint">6 حروف أو أرقام على الأقل.</span></div>
+    <div class="field"><label for="password2">تأكيد كلمة السر</label>
+      <input class="input" id="password2" name="password2" type="password" minlength="6" required></div>
+    <button class="btn btn-primary btn-block" type="submit">حفظ كلمة السر</button>
+  </form>`;
+  return layout({ user, active: '', title: 'كلمة السر', body, unread: ctx.unread, flash: ctx.flash });
+}
+
+async function savePassword(request, user) {
+  const b = await formBody(request);
+  const pw = (b.password || '').trim();
+  if (pw.length < 6) return redirect('/password?err=' + encodeURIComponent('كلمة السر لازم 6 حروف على الأقل'));
+  if (pw !== (b.password2 || '').trim()) return redirect('/password?err=' + encodeURIComponent('كلمتين السر مش زي بعض'));
+  const h = await hashPassword(pw);
+  await q.run('UPDATE users SET password_hash = ?, salt = ?, must_change_password = 0 WHERE id = ?', h.hash, h.salt, user.id);
+  return redirect(homeFor(user));
+}
+
+async function joinPage(request, code, url) {
+  const g = await q.get(`SELECT g.id, g.name, s.name AS subject_name, gr.name AS level, st.name AS stage
+    FROM groups g JOIN subjects s ON s.id = g.subject_id JOIN grades gr ON gr.id = g.grade_id JOIN stages st ON st.id = gr.stage_id
+    WHERE g.invite_code = ?`, code);
+  if (!g) return html(layout({ user: null, title: 'لينك غلط', showNav: false, body: `<div class="empty"><p>اللينك مش صحيح</p><small>اطلب لينك جديد من المدرس</small></div>` }), 404);
+  const done = url.searchParams.get('done');
+  const err = url.searchParams.get('err');
+  const body = `
+  <div class="login-wrap">
+    <div class="login-brand">
+      <img class="brand-lockup" src="/brand-lockup-t.png" alt="سلسلة الفارس">
+      <h1 style="font-size:20px">تسجيل طالب جديد</h1>
+      <p>${esc(g.stage)} · ${esc(g.level)} · ${esc(g.name)}</p>
+    </div>
+    <div class="login-card">
+      ${done ? `<div class="flash flash-ok">${icon('check')}<span>طلبك وصل — استنى موافقة المدرس، وبعدها هتقدر تدخل.</span></div>` : ''}
+      ${err ? `<div class="flash flash-err">${icon('alert')}<span>${esc(err)}</span></div>` : ''}
+      ${done ? `<a class="btn btn-primary btn-block mt-12" href="/login">صفحة الدخول</a>` : `
+      <form method="post" action="/join/${esc(code)}">
+        <div class="field"><label for="name">اسمك</label>
+          <input class="input" id="name" name="name" placeholder="مثال: أحمد محمود" required></div>
+        <div class="field"><label for="phone">رقم الموبايل</label>
+          <input class="input" id="phone" name="phone" inputmode="tel" placeholder="01xxxxxxxxx" required>
+          <span class="hint">هتدخل بيه بعد كده.</span></div>
+        <div class="field"><label for="password">كلمة السر</label>
+          <input class="input" id="password" name="password" type="password" minlength="6" required></div>
+        <button class="btn btn-primary btn-block" type="submit">سجّل</button>
+      </form>`}
+    </div>
+  </div>`;
+  return html(layout({ user: null, title: 'تسجيل طالب', body, bodyClass: 'login-body', showNav: false }));
+}
+
+async function joinSubmit(request, code) {
+  const b = await formBody(request);
+  const g = await q.get('SELECT g.id FROM groups g WHERE g.invite_code = ?', code);
+  if (!g) return redirect('/login');
+  const name = (b.name || '').trim();
+  const phone = (b.phone || '').trim();
+  const pw = (b.password || '').trim();
+  if (!name || !phone || pw.length < 6) return redirect(`/join/${code}?err=` + encodeURIComponent('اكمل البيانات — كلمة السر 6 حروف على الأقل'));
+  const dup = await q.get('SELECT id FROM users WHERE phone = ?', phone);
+  if (dup) return redirect(`/join/${code}?err=` + encodeURIComponent('الرقم ده مسجل قبل كده — كلم المدرس'));
+  const h = await hashPassword(pw);
+  const u = await q.run('INSERT INTO users (role,name,email,phone,password_hash,salt,created_at,must_change_password) VALUES (?,?,?,?,?,?,?,?)',
+    'student', name, null, phone, h.hash, h.salt, nowISO(), 0);
+  const last = await q.get("SELECT code FROM students WHERE code LIKE 'FAR-%' ORDER BY id DESC LIMIT 1");
+  const nextNum = last && /(\d+)$/.test(last.code) ? Number(/(\d+)$/.exec(last.code)[1]) + 1 : 1001;
+  await q.run('INSERT INTO students (user_id, group_id, code, joined_at, approved) VALUES (?,?,?,?,?)',
+    u.meta.last_row_id, g.id, `FAR-${nextNum}`, nowISO(), 0);
+  return redirect(`/join/${code}?done=1`);
+}
+
+async function approveStudent(request, user, id, url) {
+  const st = await q.get(`SELECT st.id FROM students st JOIN groups g ON g.id = st.group_id WHERE st.id = ? AND g.teacher_id = ?`, id, user.id);
+  if (!st) return notFound(user);
+  await q.run('UPDATE students SET approved = 1 WHERE id = ?', id);
+  return redirect('/t/students?ok=' + encodeURIComponent('اتقبل الطالب'));
+}
+
+async function rejectStudent(request, user, id) {
+  const st = await q.get(`SELECT st.id, st.user_id FROM students st JOIN groups g ON g.id = st.group_id WHERE st.id = ? AND g.teacher_id = ?`, id, user.id);
+  if (!st) return notFound(user);
+  await q.run('DELETE FROM students WHERE id = ?', id);
+  await q.run('DELETE FROM users WHERE id = ? AND role = ?', st.user_id, 'student');
+  return redirect('/t/students?ok=' + encodeURIComponent('اتشال الطلب'));
+}
+
+function pendingBlock(pending) {
+  if (!pending.length) return '';
+  return `<div class="mt-24">
+    <div class="section-head"><h2>طلبات تسجيل</h2><span class="tiny muted">${pending.length}</span></div>
+    ${pending.map((p) => `<div class="card mb-12">
+      <div class="between">
+        <div class="row-main">
+          <div class="row-title">${esc(p.name)}</div>
+          <div class="row-sub">${esc(p.phone || '')} · ${esc(p.class_name || '')} · ${esc(p.code)}</div>
+        </div>
+      </div>
+      <div class="flex mt-12" style="gap:8px">
+        <form method="post" action="/t/students/${p.id}/approve" class="inline-form"><button class="btn btn-primary btn-sm" type="submit">${icon('check')} اقبل</button></form>
+        <form method="post" action="/t/students/${p.id}/reject" class="inline-form"><button class="btn btn-outline btn-sm" type="submit">ارفض</button></form>
+      </div>
+    </div>`).join('')}
+  </div>`;
+}
+
 /* ---------------- 404 ---------------- */
 function notFound(user) {
   return html(layout({
@@ -3159,14 +3377,26 @@ async function handle(request) {
     if (!u || !(await verifyPassword(b.password || '', u.password_hash, u.salt))) {
       return html(loginPage({ error: 'البريد أو الموبايل أو كلمة المرور غلط', email: who }), 401);
     }
+    if (u.role === 'student') {
+      const st = await q.get('SELECT approved FROM students WHERE user_id = ?', u.id);
+      if (st && !Number(st.approved)) {
+        return html(loginPage({ error: 'حسابك مستني موافقة المدرس — كلم أ / فارس المزين', email: who }), 403);
+      }
+    }
     const sid = randomHex(24);
     await q.run('INSERT INTO auth_sessions (id,user_id,created_at,expires_at) VALUES (?,?,?,?)', sid, u.id, nowISO(), new Date(Date.now() + 30 * 86400000).toISOString());
-    return redirect(homeFor(u), { 'Set-Cookie': cookie(SESSION_COOKIE, sid) });
+    const go = Number(u.must_change_password) === 1 ? '/password' : homeFor(u);
+    return redirect(go, { 'Set-Cookie': cookie(SESSION_COOKIE, sid) });
   }
   if (path === '/logout' && method === 'POST') {
     const sid = parseCookies(request)[SESSION_COOKIE];
     if (sid) await q.run('DELETE FROM auth_sessions WHERE id = ?', sid);
     return redirect('/login', { 'Set-Cookie': cookie(SESSION_COOKIE, '', { maxAge: 0 }) });
+  }
+  const jm = /^\/join\/([A-Za-z0-9]+)$/.exec(path);
+  if (jm) {
+    if (method === 'GET') return await joinPage(request, jm[1], url);
+    if (method === 'POST') return await joinSubmit(request, jm[1]);
   }
   if (path === '/.well-known/assetlinks.json') {
     const body = JSON.stringify([{
@@ -3183,12 +3413,15 @@ async function handle(request) {
   if (!user) return redirect('/login');
 
   let m;
+  if (path === '/password' && method === 'GET') return page(await passwordPage(request, user, url));
+  if (path === '/password' && method === 'POST') return await savePassword(request, user);
 
   /* ---- المدرس ---- */
   if (user.role === 'teacher') {
     if (path === '/t' && method === 'GET') return page(await teacherHomePage(request, user, url));
     if (path === '/t/classes' && method === 'GET') return page(await classesPage(request, user, url));
     if (path === '/t/classes' && method === 'POST') return await createClass(request, user);
+    if ((m = /^\/t\/classes\/(\d+)\/fee$/.exec(path)) && method === 'POST') return await setClassFee(request, user, Number(m[1]));
     if (path === '/t/students' && method === 'GET') return page(await studentsPage(request, user, url));
     if (path === '/t/students' && method === 'POST') return await createStudent(request, user);
     if (path === '/t/students/new' && method === 'GET') return page(await newStudentPage(request, user, url));
@@ -3197,6 +3430,9 @@ async function handle(request) {
       if (method === 'POST') return await updateStudent(request, user, Number(m[1]));
     }
     if ((m = /^\/t\/students\/(\d+)\/edit$/.exec(path)) && method === 'GET') return page(await studentEditPage(request, user, Number(m[1]), url));
+    if ((m = /^\/t\/students\/(\d+)\/login$/.exec(path)) && method === 'GET') return page(await loginInfoPage(request, user, Number(m[1]), url));
+    if ((m = /^\/t\/students\/(\d+)\/approve$/.exec(path)) && method === 'POST') return await approveStudent(request, user, Number(m[1]), url);
+    if ((m = /^\/t\/students\/(\d+)\/reject$/.exec(path)) && method === 'POST') return await rejectStudent(request, user, Number(m[1]));
 
     if (path === '/t/lessons' && method === 'GET') return page(await lessonsPage(request, user, url));
     if (path === '/t/lessons/new' && method === 'GET') return page(await lessonNewPage(request, user));
