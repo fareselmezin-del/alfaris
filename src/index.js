@@ -2,7 +2,7 @@
  * منصة سلسلة الفارس — Cloudflare Worker
  * D1 + HTML من السيرفر + جلسات بكوكيز
  */
-import { q, nowISO, initSchema, seedDefaults, seedDemo } from './db.js';
+import { q, nowISO, initSchema, seedDefaults } from './db.js';
 import { hashPassword, verifyPassword, randomHex } from './crypto.js';
 import { esc, layout, icon } from './html.js';
 import { loginPage } from './views/auth.js';
@@ -314,7 +314,6 @@ async function handle(request, env) {
       const ins = await q.run('INSERT INTO users (role,name,email,phone,password_hash,salt,created_at) VALUES (?,?,?,?,?,?,?)',
         'teacher', (b.name || 'المدرس').trim(), (b.email || '').trim().toLowerCase(), (b.phone || '').trim() || null, pw.hash, pw.salt, nowISO());
       await seedDefaults(ins.meta.last_row_id);
-      await seedDemo({ teacherId: ins.meta.last_row_id });
       const sid = randomHex(24);
       await q.run('INSERT INTO auth_sessions (id,user_id,created_at,expires_at) VALUES (?,?,?,?)', sid, ins.meta.last_row_id, nowISO(), new Date(Date.now() + 30 * 86400000).toISOString());
       return redirect('/t', { 'Set-Cookie': cookie(SESSION_COOKIE, sid) });
