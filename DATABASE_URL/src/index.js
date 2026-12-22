@@ -1,2 +1,1 @@
-// منصة سلسلة الفارس — نقطة الدخول
-export { default } from './app.js';
+export { default } from './index (6).js';
