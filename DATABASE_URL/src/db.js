@@ -4,7 +4,7 @@ import { neon } from '@neondatabase/serverless';
 
 let _sql = null;
 function conn() {
-  if (!_sql) _sql = neon(process.env.DATABASE_URL);
+  if (!_sql) _sql = neon(String(process.env.DATABASE_URL || '').replace(/^DATABASE_URL=/, '').trim());
   return _sql;
 }
 
