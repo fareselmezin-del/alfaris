@@ -1,1 +1,1 @@
-export { default } from './qbw.js';
+export { default } from './qbz.js';
