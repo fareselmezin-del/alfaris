@@ -1,1 +1,1 @@
-export { default } from './qci (3).js';
+export { default } from './qck.js';
