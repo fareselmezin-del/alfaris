@@ -1,0 +1,11 @@
+name: keepalive
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: ping alfaris
+        run: curl -sS -o /dev/null -w "%{http_code} %{time_total}s\n" --max-time 120 https://alfaris.onrender.com/login
